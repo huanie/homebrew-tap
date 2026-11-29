@@ -1,0 +1,120 @@
+name: Update seeleseek cask
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force SHA-256 refresh even if version matches"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-seeleseek
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          release=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/bretth18/seeleseek/releases/latest")
+
+          tag=$(printf '%s' "$release" | jq -r '.tag_name // empty')
+          asset_url=$(printf '%s' "$release" | jq -r '.assets[]? | select(.name == "seeleseek.pkg") | .browser_download_url' | head -n 1)
+          latest="${tag#v}"
+
+          if [[ -z "$latest" || -z "$asset_url" ]]; then
+            echo "Latest release is missing tag or seeleseek.pkg asset; skipping."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ ! "$latest" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+            echo "Unexpected version format: $latest" >&2
+            exit 1
+          fi
+
+          current=$(sed -n 's/^[[:space:]]*version "\([^"]*\)"/\1/p' Casks/seeleseek.rb | head -n 1)
+          if [[ "$latest" == "$current" && "$FORCE" != "true" ]]; then
+            echo "Already at latest version (${current})."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Updating seeleseek: ${current} -> ${latest}"
+          echo "update=true" >> "$GITHUB_OUTPUT"
+          echo "version=${latest}" >> "$GITHUB_OUTPUT"
+          echo "asset_url=${asset_url}" >> "$GITHUB_OUTPUT"
+
+      - name: Update cask
+        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST_VERSION: ${{ steps.check.outputs.version }}
+          ASSET_URL: ${{ steps.check.outputs.asset_url }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/seeleseek.pkg "$ASSET_URL"
+          sha=$(shasum -a 256 /tmp/seeleseek.pkg | awk '{print $1}')
+          if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid SHA-256: $sha" >&2
+            exit 1
+          fi
+
+          SHA="$sha" ruby -e '
+            path = "Casks/seeleseek.rb"
+            content = File.read(path)
+            version_re = /^(\s*version\s+")[^"]+(")/
+            sha_re = /^(\s*sha256\s+")[^"]+(")/
+            abort "Missing version or sha256 stanza" unless content.match?(version_re) && content.match?(sha_re)
+            updated = content
+              .sub(version_re, "\\1#{ENV.fetch("LATEST_VERSION")}\\2")
+              .sub(sha_re, "\\1#{ENV.fetch("SHA")}\\2")
+            File.write(path, updated)
+          '
+
+      - name: Validate with Homebrew
+        if: steps.check.outputs.update == 'true'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tap_dir="$(brew --repository)/Library/Taps/huanie/homebrew-tap"
+          mkdir -p "$(dirname "$tap_dir")"
+          rm -rf "$tap_dir"
+          ln -s "$GITHUB_WORKSPACE" "$tap_dir"
+          brew trust huanie/tap
+          brew style huanie/tap/seeleseek
+          brew audit --cask --online --strict huanie/tap/seeleseek
+
+      - name: Commit and push
+        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST_VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet Casks/seeleseek.rb; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/seeleseek.rb
+          git commit -m "seeleseek ${LATEST_VERSION}"
+          git push origin HEAD:main
